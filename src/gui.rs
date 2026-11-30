@@ -4,7 +4,7 @@ use crate::{GroupCategory, LoadedSave, TiValue};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::OnceLock,
 };
@@ -173,6 +173,9 @@ struct TiseApp {
     // Feature: filter TIRegionState objects by nation.
     region_nation_filter: Option<i64>,
     region_nation_search: String,
+    // Feature: filter the virtual Contested Regions group by contesting nation.
+    contested_region_nation_filter: Option<i64>,
+    contested_region_nation_search: String,
     nation_state_search: String,
 
     // Feature: filter TIOrgState objects by controlling faction.
@@ -2174,6 +2177,109 @@ impl TiseApp {
         }
     }
 
+    /// Removes `region_id` from a nation's `claims`, recording the edit for undo.
+    fn remove_nation_claim(&mut self, save: &mut LoadedSave, nation_id: i64, region_id: i64) {
+        let group = statics::TI_GROUP_NATION_STATE;
+        let prop = statics::TI_PROP_CLAIMS;
+        let Some(before) = save
+            .get_object_value(group, nation_id)
+            .and_then(|o| o.get(prop))
+            .cloned()
+        else {
+            self.last_error = Some(statics::EN_ERR_LOCATE_SELECTED_OBJECT.to_string());
+            return;
+        };
+        let TiValue::Array(items) = &before else {
+            return;
+        };
+        let after = TiValue::Array(
+            items
+                .iter()
+                .filter(|item| item.is_relational_ref() != Some(region_id))
+                .cloned()
+                .collect(),
+        );
+        if after == before {
+            return;
+        }
+        let Some(value_obj) = save.get_object_value_mut(group, nation_id) else {
+            self.last_error = Some(statics::EN_ERR_LOCATE_SELECTED_OBJECT.to_string());
+            return;
+        };
+        value_obj.insert(prop.to_string(), after.clone());
+        save.rebuild_index();
+        save.refresh_dirty();
+
+        let name_of = |id: i64| {
+            save.index
+                .id_to_display_name
+                .get(&id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let desc = statics::EN_ACTION_REMOVED_CLAIM
+            .replace("{sort_id}", statics::EN_SORT_ID)
+            .replace("{nation_id}", &nation_id.to_string())
+            .replace("{region_id}", &region_id.to_string())
+            .replace("{region_name}", &name_of(region_id))
+            .replace("{nation_name}", &name_of(nation_id));
+        self.record_action(EditAction {
+            group: group.to_string(),
+            object_id: nation_id,
+            prop: prop.to_string(),
+            before: Some(before),
+            after: Some(after),
+            description: desc.clone(),
+        });
+        self.status = desc;
+        self.last_error = None;
+    }
+
+    /// "Complete tomorrow" cheat: sets a hab module's `completionDate` to one day after the
+    /// in-game time, recording the edit for undo.
+    fn complete_hab_module_tomorrow(&mut self, save: &mut LoadedSave, object_id: i64) {
+        let group = statics::TI_GROUP_HAB_MODULE_STATE;
+        let prop = statics::TI_PROP_COMPLETION_DATE;
+        let Some(tomorrow) = in_game_tomorrow(save) else {
+            self.last_error = Some(statics::EN_ERR_READ_GAME_TIME.to_string());
+            return;
+        };
+        let after = TiValue::String(tomorrow);
+        let before = save
+            .get_object_value(group, object_id)
+            .and_then(|o| o.get(prop))
+            .cloned();
+        {
+            let Some(value_obj) = save.get_object_value_mut(group, object_id) else {
+                self.last_error = Some(statics::EN_ERR_LOCATE_SELECTED_OBJECT.to_string());
+                return;
+            };
+            value_obj.insert(prop.to_string(), after.clone());
+        }
+        save.rebuild_index();
+        save.refresh_dirty();
+
+        let desc = format!(
+            "{} {}: {}",
+            statics::EN_SORT_ID,
+            object_id,
+            Self::describe_change(prop, before.as_ref(), Some(&after))
+        );
+        if self.selected_property.as_deref() == Some(prop) {
+            self.edit_buffer = after.to_json5_compact();
+        }
+        self.record_action(EditAction {
+            group: group.to_string(),
+            object_id,
+            prop: prop.to_string(),
+            before,
+            after: Some(after),
+            description: desc.clone(),
+        });
+        self.status = desc;
+        self.last_error = None;
+    }
+
     fn set_property_null(&mut self, save: &mut LoadedSave) {
         let Some(group) = self.selected_group.clone() else {
             return;
@@ -2742,6 +2848,16 @@ impl TiseApp {
         save: &mut LoadedSave,
     ) {
         ui.heading(statics::EN_HEADING_EDIT);
+        if self.selected_group.as_deref() == Some(statics::TI_GROUP_HAB_MODULE_STATE)
+            && let Some(object_id) = self.selected_object_id
+            && hab_module_construction_completed(save, object_id) != Some(true)
+            && ui
+                .button(statics::EN_BUTTON_COMPLETE_TOMORROW)
+                .on_hover_text(statics::EN_HOVER_COMPLETE_TOMORROW)
+                .clicked()
+        {
+            self.complete_hab_module_tomorrow(save, object_id);
+        }
         ui.separator();
 
         let scroll_h = ui.available_height();
@@ -4094,6 +4210,108 @@ fn control_point_nation_id(save: &crate::LoadedSave, control_point_id: i64) -> O
         .is_relational_ref()
 }
 
+/// Claimed regions mapped to the nations whose `claims` include them, keeping only regions
+/// claimed by more than one nation (Alien Administration is not counted). Nation IDs are sorted ascending.
+fn contested_region_claimants(save: &crate::LoadedSave) -> HashMap<i64, BTreeSet<i64>> {
+    let mut claimants: HashMap<i64, BTreeSet<i64>> = HashMap::new();
+    let nations = save
+        .index
+        .objects_by_group
+        .get(statics::TI_GROUP_NATION_STATE)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    for nation in nations {
+        let Some(props) = save.get_object_value(statics::TI_GROUP_NATION_STATE, nation.id) else {
+            continue;
+        };
+        let is_alien = matches!(
+            props.get(statics::TI_PROP_TEMPLATE_NAME),
+            Some(TiValue::String(t)) if t == statics::TI_NATION_TEMPLATE_ALIEN
+        );
+        let Some(TiValue::Array(claims)) = props.get(statics::TI_PROP_CLAIMS) else {
+            continue;
+        };
+        if is_alien {
+            continue;
+        }
+        for region_id in claims.iter().filter_map(TiValue::is_relational_ref) {
+            claimants.entry(region_id).or_default().insert(nation.id);
+        }
+    }
+    claimants.retain(|_, nations| nations.len() > 1);
+    claimants
+}
+
+enum ContestedRegionAction {
+    GoToNation(i64),
+    RemoveClaim(i64),
+}
+
+/// Shows the nations contesting a region. Returns the action the user chose, if any.
+fn render_contested_region_view(
+    ui: &mut egui::Ui,
+    save: &LoadedSave,
+    region_id: i64,
+) -> Option<ContestedRegionAction> {
+    let name_of = |id: i64| {
+        save.index
+            .id_to_display_name
+            .get(&id)
+            .map(String::as_str)
+            .unwrap_or(statics::EN_EMPTY)
+    };
+    ui.horizontal(|ui| {
+        ui.heading(statics::GROUP_CONTESTED_REGIONS);
+        ui.separator();
+        ui.label(format!("{region_id}: {}", name_of(region_id)));
+    });
+    ui.separator();
+
+    let owner = region_nation_id(save, region_id);
+    if let Some(owner) = owner {
+        ui.label(format!(
+            "{} {owner}: {}",
+            statics::EN_LABEL_REGION_OWNER,
+            name_of(owner)
+        ));
+    }
+
+    let claimants = contested_region_claimants(save)
+        .remove(&region_id)
+        .unwrap_or_default();
+    ui.label(format!(
+        "{} ({})",
+        statics::EN_LABEL_CONTESTING_NATIONS,
+        claimants.len()
+    ));
+    let mut action = None;
+    for nation_id in claimants {
+        ui.horizontal(|ui| {
+            if ui.small_button(statics::EN_BTN_GO).clicked() {
+                action = Some(ContestedRegionAction::GoToNation(nation_id));
+            }
+            let is_owner = Some(nation_id) == owner;
+            if ui
+                .add_enabled(
+                    !is_owner,
+                    egui::Button::new(statics::EN_BTN_REMOVE_CLAIM).small(),
+                )
+                .on_disabled_hover_text(statics::EN_HINT_OWNER_CLAIM_LOCKED)
+                .clicked()
+            {
+                action = Some(ContestedRegionAction::RemoveClaim(nation_id));
+            }
+            let owner_tag = if is_owner {
+                statics::EN_TAG_REGION_OWNER
+            } else {
+                ""
+            };
+            ui.label(format!("{nation_id}: {}{owner_tag}", name_of(nation_id)));
+        });
+    }
+    action
+}
+
 fn region_nation_id(save: &crate::LoadedSave, region_id: i64) -> Option<i64> {
     save.get_object_value(statics::TI_GROUP_REGION_STATE, region_id)?
         .get(statics::TI_PROP_NATION)?
@@ -4106,6 +4324,62 @@ fn hab_module_construction_completed(save: &crate::LoadedSave, module_id: i64) -
         crate::TiValue::Bool(b) => Some(*b),
         _ => None,
     }
+}
+
+/// Number of days in `month` (1-12) of `year`, Gregorian.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Formats the in-game date plus one day as a `completionDate` string, keeping the
+/// time of day. Returns `None` for out-of-range fields.
+fn next_day_date_string(
+    (year, month, day): (i64, i64, i64),
+    (hour, minute, second): (i64, i64, i64),
+) -> Option<String> {
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    let (mut y, mut m, mut d) = (year, month, day + 1);
+    if d > days_in_month(y, m) {
+        d = 1;
+        m += 1;
+        if m > 12 {
+            m = 1;
+            y += 1;
+        }
+    }
+    Some(format!(
+        "{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.0000000"
+    ))
+}
+
+/// Reads `TITimeState.currentDateTime` and returns that moment plus one day, in the
+/// format used by `TIHabModuleState.completionDate`.
+fn in_game_tomorrow(save: &crate::LoadedSave) -> Option<String> {
+    let group = save
+        .index
+        .objects_by_group
+        .keys()
+        .find(|g| LoadedSave::group_display_name(g) == statics::TI_GROUP_TIME_STATE)?;
+    let id = save.index.objects_by_group.get(group)?.first()?.id;
+    let now = save
+        .get_object_value(group, id)?
+        .get(statics::TI_PROP_CURRENT_DATE_TIME)?
+        .as_object()?;
+    let field = |name: &str| match now.get(name)? {
+        TiValue::Number(n) => n.as_i64(),
+        _ => None,
+    };
+    next_day_date_string(
+        (field("year")?, field("month")?, field("day")?),
+        (field("hour")?, field("minute")?, field("second")?),
+    )
 }
 
 fn array_of_relational_refs(val: &TiValue) -> Option<Vec<i64>> {
@@ -5431,6 +5705,12 @@ impl eframe::App for TiseApp {
         if objects_by_group.contains_key(statics::TI_GROUP_FACTION_STATE) {
             groups.push(statics::GROUP_FINISHED_PROJECTS.to_string());
         }
+        // Virtual group: regions claimed by more than one nation.
+        if objects_by_group.contains_key(statics::TI_GROUP_REGION_STATE)
+            && objects_by_group.contains_key(statics::TI_GROUP_NATION_STATE)
+        {
+            groups.push(statics::GROUP_CONTESTED_REGIONS.to_string());
+        }
         // Virtual group: factionEffectsNames, split out of TIEffectsState.
         let effects_group = Self::effects_state_group(&save);
         if effects_group.is_some() {
@@ -6087,34 +6367,62 @@ impl eframe::App for TiseApp {
                             "control_point_nation_filter",
                         );
                     } else if self.selected_group.as_deref() == Some(statics::TI_GROUP_REGION_STATE)
+                        || self.selected_group.as_deref() == Some(statics::GROUP_CONTESTED_REGIONS)
                     {
-                        ui.horizontal(|ui| {
-                            ui.label(statics::EN_LABEL_SORT);
-                            ui.selectable_value(
-                                &mut self.sort_objects_by_id,
-                                false,
-                                statics::EN_SORT_NAME,
-                            );
-                            ui.selectable_value(
-                                &mut self.sort_objects_by_id,
-                                true,
-                                statics::EN_SORT_ID,
-                            );
-                        });
+                        let contested_selected = self.selected_group.as_deref()
+                            == Some(statics::GROUP_CONTESTED_REGIONS);
+                        if !contested_selected {
+                            ui.horizontal(|ui| {
+                                ui.label(statics::EN_LABEL_SORT);
+                                ui.selectable_value(
+                                    &mut self.sort_objects_by_id,
+                                    false,
+                                    statics::EN_SORT_NAME,
+                                );
+                                ui.selectable_value(
+                                    &mut self.sort_objects_by_id,
+                                    true,
+                                    statics::EN_SORT_ID,
+                                );
+                            });
+                        }
                         let mut nations: Vec<_> = objects_by_group
                             .get(statics::TI_GROUP_NATION_STATE)
                             .map(|v| v.iter().collect())
                             .unwrap_or_default();
+                        if contested_selected {
+                            // Only offer nations that actually contest a region.
+                            let contesting: BTreeSet<i64> = contested_region_claimants(&save)
+                                .into_values()
+                                .flatten()
+                                .collect();
+                            nations.retain(|n: &&crate::save::ObjectSummary| {
+                                contesting.contains(&n.id)
+                            });
+                        }
                         nations.sort_by_key(|n: &&crate::save::ObjectSummary| {
                             n.display_name.to_lowercase()
                         });
+                        let (filter, search, salt) = if contested_selected {
+                            (
+                                &mut self.contested_region_nation_filter,
+                                &mut self.contested_region_nation_search,
+                                "contested_region_nation_filter",
+                            )
+                        } else {
+                            (
+                                &mut self.region_nation_filter,
+                                &mut self.region_nation_search,
+                                "region_nation_filter",
+                            )
+                        };
                         Self::render_nation_filter_combobox(
                             ui,
                             &nations,
-                            &mut self.region_nation_filter,
-                            &mut self.region_nation_search,
+                            filter,
+                            search,
                             id_to_display_name,
-                            "region_nation_filter",
+                            salt,
                         );
                     } else {
                         ui.horizontal(|ui| {
@@ -6277,11 +6585,25 @@ impl eframe::App for TiseApp {
                     }
 
                     let mut objects: Vec<_> = objects_by_group
-                        .get(group.as_str())
+                        .get(if group == statics::GROUP_CONTESTED_REGIONS {
+                            statics::TI_GROUP_REGION_STATE
+                        } else {
+                            group.as_str()
+                        })
                         .map(|v| v.iter().collect())
                         .unwrap_or_default();
 
-                    if self.sort_objects_by_id {
+                    if group == statics::GROUP_CONTESTED_REGIONS {
+                        let contested = contested_region_claimants(&save);
+                        objects.retain(|obj| {
+                            contested.get(&obj.id).is_some_and(|nations| {
+                                self.contested_region_nation_filter
+                                    .is_none_or(|id| nations.contains(&id))
+                            })
+                        });
+                    }
+
+                    if self.sort_objects_by_id && group != statics::GROUP_CONTESTED_REGIONS {
                         objects.sort_by_key(|o| o.id);
                     } else {
                         objects.sort_by_key(|o| o.display_name.to_lowercase());
@@ -6468,6 +6790,23 @@ impl eframe::App for TiseApp {
                 return;
             }
 
+            if group == statics::GROUP_CONTESTED_REGIONS {
+                match render_contested_region_view(ui, &save, object_id) {
+                    Some(ContestedRegionAction::GoToNation(nation_id)) => {
+                        self.select_object_programmatic(
+                            statics::TI_GROUP_NATION_STATE,
+                            nation_id,
+                            true,
+                            true,
+                        );
+                    }
+                    Some(ContestedRegionAction::RemoveClaim(nation_id)) => {
+                        self.remove_nation_claim(&mut save, nation_id, object_id);
+                    }
+                    None => {}
+                }
+                return;
+            }
             let value_obj = save.get_object_value(&group, object_id).cloned();
             let Some(value_obj) = value_obj else {
                 ui.colored_label(egui::Color32::RED, statics::EN_ERR_OBJECT_VALUE_MISSING);
@@ -6619,6 +6958,47 @@ mod tests {
         LoadedSave::from_root_for_test(TiValue::Object(root))
     }
 
+    #[test]
+    fn contested_regions_need_claims_from_two_nations() {
+        let claims = |ids: &[i64]| {
+            let mut props = IndexMap::new();
+            props.insert(
+                statics::TI_PROP_CLAIMS.to_string(),
+                TiValue::Array(ids.iter().map(|&i| make_ref(i)).collect()),
+            );
+            props
+        };
+        let mut gamestates = IndexMap::new();
+        gamestates.insert(
+            statics::TI_GROUP_NATION_STATE.to_string(),
+            TiValue::Array(vec![
+                make_ti_entry(10, claims(&[1, 2])),
+                make_ti_entry(11, claims(&[1, 3, 3])),
+                make_ti_entry(12, {
+                    let mut props = claims(&[2]);
+                    props.insert(
+                        statics::TI_PROP_TEMPLATE_NAME.to_string(),
+                        TiValue::String(statics::TI_NATION_TEMPLATE_ALIEN.to_string()),
+                    );
+                    props
+                }),
+            ]),
+        );
+        let mut root = IndexMap::new();
+        root.insert(
+            statics::TI_GAMESTATES.to_string(),
+            TiValue::Object(gamestates),
+        );
+        let save = LoadedSave::from_root_for_test(TiValue::Object(root));
+        let contested = super::contested_region_claimants(&save);
+        assert_eq!(contested.len(), 1);
+        assert_eq!(contested[&1], std::collections::BTreeSet::from([10, 11]));
+        assert!(
+            !contested.contains_key(&2),
+            "alien claims must not contest a region"
+        );
+    }
+
     fn summary(id: i64) -> ObjectSummary {
         ObjectSummary {
             id,
@@ -6677,6 +7057,33 @@ mod tests {
             singleton_object_id("TITimeState", &[summary(1), summary(2)]),
             None
         );
+    }
+
+    #[test]
+    fn next_day_date_string_rolls_over_month_and_year() {
+        use super::next_day_date_string as f;
+        assert_eq!(
+            f((2026, 11, 3), (0, 20, 15)).as_deref(),
+            Some("2026-11-04T00:20:15.0000000")
+        );
+        assert_eq!(
+            f((2026, 11, 30), (0, 0, 0)).as_deref(),
+            Some("2026-12-01T00:00:00.0000000")
+        );
+        assert_eq!(
+            f((2026, 12, 31), (0, 0, 0)).as_deref(),
+            Some("2027-01-01T00:00:00.0000000")
+        );
+        assert_eq!(
+            f((2028, 2, 28), (0, 0, 0)).as_deref(),
+            Some("2028-02-29T00:00:00.0000000")
+        );
+        assert_eq!(
+            f((2027, 2, 28), (0, 0, 0)).as_deref(),
+            Some("2027-03-01T00:00:00.0000000")
+        );
+        assert_eq!(f((2027, 2, 29), (0, 0, 0)), None);
+        assert_eq!(f((2027, 13, 1), (0, 0, 0)), None);
     }
 
     #[test]
