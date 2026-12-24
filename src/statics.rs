@@ -390,7 +390,7 @@ pub const TI_GROUP_EFFECTS_STATE: &str = "TIEffectsState";
 pub const TI_PROP_FACTION_EFFECTS_NAMES: &str = "factionEffectsNames";
 pub const EN_FACTION_EFFECTS_MISSING: &str = "This faction has no entry in factionEffectsNames.";
 pub const EN_FACTION_EFFECTS_NOT_LIST: &str =
-    "Not a list of effect names; edit it via TIEffectsState.";
+    "Not a list of effect names; edit the raw value instead.";
 pub const EN_FACTION_EFFECTS_HINT: &str =
     "Grouped by context (right-click a context header to remove it). Click an effect to remove it.";
 pub const EN_FACTION_EFFECTS_NO_CATALOG: &str =

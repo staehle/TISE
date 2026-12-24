@@ -1,3 +1,13 @@
+# 2.4.0
+Action by @lin0287:
+- New "Finished Projects" group: edit each faction's `finishedProjectNames` with a draft/Apply flow; repeatable projects show their completed count and can be adjusted
+- New "Faction Effects" group: edit each faction's `factionEffectsNames` grouped by context; add or remove effects (validated against `TIEffectTemplate` when the game folder is set), and stackable effects collapse into counted chips with a Revert button that undoes applied changes
+- New "Contested Regions" group: lists regions claimed by more than one nation, with a Remove claim button (the owning nation's claim is locked)
+- Control Points and Regions can be filtered by a nation (searchable dropdown); the Nations group picks from a dropdown in the header and auto-selects the first nation by name
+- Hab modules get a "Complete tomorrow" button that sets `completionDate` to one day after the current in-game time
+- `factionEffectsNames` is now hidden under TIEffectsState; edit it from the Faction Effects group instead
+- Tests for effect contexts and group lookup
+
 # 2.3.2
 Action by @lin0287:
 - Project progress editor: new projects go into the first free valid slot (3, then 4/5 if the org/hab slot is unlocked, then 6+; slots 0-2 are ignored by the game), the picker only offers the faction's available projects, and cards warn about entries in slots below 3 or for already-finished projects

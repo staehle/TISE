@@ -1664,6 +1664,7 @@ impl TiseApp {
                 self.redo_stack.clear();
                 self.faction_effects_baseline.clear();
                 self.faction_effects_draft = None;
+                self.finished_projects_draft = None;
                 self.changes_open = false;
             }
             Err(e) => {
@@ -6350,7 +6351,20 @@ impl eframe::App for TiseApp {
                     ui.separator();
 
                     if self.selected_group.as_deref() == Some(statics::TI_GROUP_CONTROL_POINT) {
-                        // Control points replace the sort row with a nation dropdown.
+                        ui.horizontal(|ui| {
+                            ui.label(statics::EN_LABEL_SORT);
+                            ui.selectable_value(
+                                &mut self.sort_objects_by_id,
+                                false,
+                                statics::EN_SORT_NAME,
+                            );
+                            ui.selectable_value(
+                                &mut self.sort_objects_by_id,
+                                true,
+                                statics::EN_SORT_ID,
+                            );
+                        });
+                        // Nation dropdown filters the control points below the sort row.
                         let mut nations: Vec<_> = objects_by_group
                             .get(statics::TI_GROUP_NATION_STATE)
                             .map(|v| v.iter().collect())
