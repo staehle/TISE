@@ -4,7 +4,7 @@ use crate::{GroupCategory, LoadedSave, TiValue};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::OnceLock,
 };
@@ -51,6 +51,8 @@ struct NameListLabels {
     add: &'static str,
     search_hint: &'static str,
     no_game_data: &'static str,
+    /// Leave repeatable entries out of the current list (shown elsewhere).
+    hide_repeatable: bool,
 }
 
 const NAME_LIST_TRAITS: NameListLabels = NameListLabels {
@@ -60,6 +62,7 @@ const NAME_LIST_TRAITS: NameListLabels = NameListLabels {
     add: statics::EN_TRAIT_ADD,
     search_hint: statics::EN_TRAIT_SEARCH_HINT,
     no_game_data: statics::EN_TRAIT_NO_GAME_DATA,
+    hide_repeatable: false,
 };
 
 const NAME_LIST_PROJECTS: NameListLabels = NameListLabels {
@@ -69,10 +72,17 @@ const NAME_LIST_PROJECTS: NameListLabels = NameListLabels {
     add: statics::EN_PROJECT_ADD,
     search_hint: statics::EN_PROJECT_SEARCH_HINT,
     no_game_data: statics::EN_PROJECT_NO_GAME_DATA,
+    hide_repeatable: false,
 };
 
 const NAME_LIST_AVAILABLE_PROJECTS: NameListLabels = NameListLabels {
     title: statics::EN_AVAILABLE_PROJECT_EDITOR,
+    ..NAME_LIST_PROJECTS
+};
+
+const NAME_LIST_FINISHED_PROJECTS: NameListLabels = NameListLabels {
+    title: statics::EN_FINISHED_PROJECT_EDITOR,
+    hide_repeatable: true,
     ..NAME_LIST_PROJECTS
 };
 
@@ -83,6 +93,7 @@ const NAME_LIST_TECHS: NameListLabels = NameListLabels {
     add: statics::EN_TECH_ADD,
     search_hint: statics::EN_TECH_SEARCH_HINT,
     no_game_data: statics::EN_TECH_NO_GAME_DATA,
+    hide_repeatable: false,
 };
 
 /// The main application state and GUI logic.
@@ -156,6 +167,17 @@ struct TiseApp {
     // Feature: filter TIHabModuleState objects by controlling faction.
     hab_module_faction_filter: Option<i64>,
 
+    // Feature: filter TIControlPoint objects by nation.
+    control_point_nation_filter: Option<i64>,
+    control_point_nation_search: String,
+    // Feature: filter TIRegionState objects by nation.
+    region_nation_filter: Option<i64>,
+    region_nation_search: String,
+    // Feature: filter the virtual Contested Regions group by contesting nation.
+    contested_region_nation_filter: Option<i64>,
+    contested_region_nation_search: String,
+    nation_state_search: String,
+
     // Feature: filter TIOrgState objects by controlling faction.
     org_faction_filter: OrgFactionFilter,
 
@@ -207,6 +229,13 @@ struct TiseApp {
     game_dir_error: Option<String>,
     /// Search text for the councillor trait picker.
     trait_add_filter: String,
+    /// Unapplied edits to one faction's finished projects (faction id, staged list).
+    finished_projects_draft: Option<(i64, Vec<TiValue>)>,
+    /// Unapplied edits to one faction's effects (faction id, staged context map).
+    faction_effects_draft: Option<(i64, indexmap::IndexMap<String, TiValue>)>,
+    /// Each faction's effects as loaded, captured on its first Apply, so Revert
+    /// can still undo applied changes after switching factions.
+    faction_effects_baseline: std::collections::HashMap<i64, indexmap::IndexMap<String, TiValue>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1633,6 +1662,8 @@ impl TiseApp {
 
                 self.undo_stack.clear();
                 self.redo_stack.clear();
+                self.faction_effects_baseline.clear();
+                self.faction_effects_draft = None;
                 self.changes_open = false;
             }
             Err(e) => {
@@ -2065,6 +2096,15 @@ impl TiseApp {
         }
     }
 
+    /// Real save group holding TIEffectsState, if the save has one.
+    fn effects_state_group(save: &LoadedSave) -> Option<String> {
+        save.index
+            .objects_by_group
+            .keys()
+            .find(|g| LoadedSave::group_display_name(g) == statics::TI_GROUP_EFFECTS_STATE)
+            .cloned()
+    }
+
     fn apply_property_edit(&mut self, save: &mut LoadedSave) {
         let Some(group) = self.selected_group.clone() else {
             return;
@@ -2135,6 +2175,109 @@ impl TiseApp {
         {
             self.refresh_public_opinion_editor(obj, &prop);
         }
+    }
+
+    /// Removes `region_id` from a nation's `claims`, recording the edit for undo.
+    fn remove_nation_claim(&mut self, save: &mut LoadedSave, nation_id: i64, region_id: i64) {
+        let group = statics::TI_GROUP_NATION_STATE;
+        let prop = statics::TI_PROP_CLAIMS;
+        let Some(before) = save
+            .get_object_value(group, nation_id)
+            .and_then(|o| o.get(prop))
+            .cloned()
+        else {
+            self.last_error = Some(statics::EN_ERR_LOCATE_SELECTED_OBJECT.to_string());
+            return;
+        };
+        let TiValue::Array(items) = &before else {
+            return;
+        };
+        let after = TiValue::Array(
+            items
+                .iter()
+                .filter(|item| item.is_relational_ref() != Some(region_id))
+                .cloned()
+                .collect(),
+        );
+        if after == before {
+            return;
+        }
+        let Some(value_obj) = save.get_object_value_mut(group, nation_id) else {
+            self.last_error = Some(statics::EN_ERR_LOCATE_SELECTED_OBJECT.to_string());
+            return;
+        };
+        value_obj.insert(prop.to_string(), after.clone());
+        save.rebuild_index();
+        save.refresh_dirty();
+
+        let name_of = |id: i64| {
+            save.index
+                .id_to_display_name
+                .get(&id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let desc = statics::EN_ACTION_REMOVED_CLAIM
+            .replace("{sort_id}", statics::EN_SORT_ID)
+            .replace("{nation_id}", &nation_id.to_string())
+            .replace("{region_id}", &region_id.to_string())
+            .replace("{region_name}", &name_of(region_id))
+            .replace("{nation_name}", &name_of(nation_id));
+        self.record_action(EditAction {
+            group: group.to_string(),
+            object_id: nation_id,
+            prop: prop.to_string(),
+            before: Some(before),
+            after: Some(after),
+            description: desc.clone(),
+        });
+        self.status = desc;
+        self.last_error = None;
+    }
+
+    /// "Complete tomorrow" cheat: sets a hab module's `completionDate` to one day after the
+    /// in-game time, recording the edit for undo.
+    fn complete_hab_module_tomorrow(&mut self, save: &mut LoadedSave, object_id: i64) {
+        let group = statics::TI_GROUP_HAB_MODULE_STATE;
+        let prop = statics::TI_PROP_COMPLETION_DATE;
+        let Some(tomorrow) = in_game_tomorrow(save) else {
+            self.last_error = Some(statics::EN_ERR_READ_GAME_TIME.to_string());
+            return;
+        };
+        let after = TiValue::String(tomorrow);
+        let before = save
+            .get_object_value(group, object_id)
+            .and_then(|o| o.get(prop))
+            .cloned();
+        {
+            let Some(value_obj) = save.get_object_value_mut(group, object_id) else {
+                self.last_error = Some(statics::EN_ERR_LOCATE_SELECTED_OBJECT.to_string());
+                return;
+            };
+            value_obj.insert(prop.to_string(), after.clone());
+        }
+        save.rebuild_index();
+        save.refresh_dirty();
+
+        let desc = format!(
+            "{} {}: {}",
+            statics::EN_SORT_ID,
+            object_id,
+            Self::describe_change(prop, before.as_ref(), Some(&after))
+        );
+        if self.selected_property.as_deref() == Some(prop) {
+            self.edit_buffer = after.to_json5_compact();
+        }
+        self.record_action(EditAction {
+            group: group.to_string(),
+            object_id,
+            prop: prop.to_string(),
+            before,
+            after: Some(after),
+            description: desc.clone(),
+        });
+        self.status = desc;
+        self.last_error = None;
     }
 
     fn set_property_null(&mut self, save: &mut LoadedSave) {
@@ -2402,6 +2545,93 @@ impl TiseApp {
         self.public_opinion_remainder = Some(1.0 - sum);
     }
 
+    fn render_nation_filter_combobox(
+        ui: &mut egui::Ui,
+        nations: &[&crate::save::ObjectSummary],
+        filter: &mut Option<i64>,
+        search: &mut String,
+        id_to_display_name: &std::collections::HashMap<i64, String>,
+        id_salt: &str,
+    ) {
+        ui.horizontal(|ui| {
+            ui.label(statics::EN_LABEL_FILTER_NATION);
+            let selected_label = filter
+                .and_then(|id| id_to_display_name.get(&id))
+                .map(String::as_str)
+                .unwrap_or(statics::EN_FILTER_ALL_NATIONS);
+            egui::ComboBox::from_id_salt(id_salt)
+                .selected_text(selected_label)
+                .show_ui(ui, |ui| {
+                    let search_resp = ui.add(
+                        egui::TextEdit::singleline(search)
+                            .hint_text(statics::EN_HINT_SEARCH_NATIONS),
+                    );
+                    if !search_resp.has_focus() && search.is_empty() {
+                        search_resp.request_focus();
+                    }
+                    ui.separator();
+                    let needle = search.trim().to_lowercase();
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            if needle.is_empty() {
+                                ui.selectable_value(filter, None, statics::EN_FILTER_ALL_NATIONS);
+                            }
+                            for nation in nations
+                                .iter()
+                                .filter(|n| n.display_name.to_lowercase().contains(&needle))
+                            {
+                                ui.selectable_value(filter, Some(nation.id), &nation.display_name);
+                            }
+                        });
+                });
+        });
+    }
+
+    /// Searchable nation dropdown; returns the nation clicked this frame, if any.
+    fn render_nation_picker_combobox(
+        ui: &mut egui::Ui,
+        nations: &[&crate::save::ObjectSummary],
+        current: i64,
+        search: &mut String,
+        id_to_display_name: &std::collections::HashMap<i64, String>,
+    ) -> Option<i64> {
+        let mut picked = None;
+        ui.label(statics::EN_LABEL_FILTER_NATION);
+        let selected_label = id_to_display_name
+            .get(&current)
+            .map(String::as_str)
+            .unwrap_or(statics::EN_FILTER_SELECT_NATION);
+        egui::ComboBox::from_id_salt("nation_state_picker")
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                let search_resp = ui.add(
+                    egui::TextEdit::singleline(search).hint_text(statics::EN_HINT_SEARCH_NATIONS),
+                );
+                if !search_resp.has_focus() && search.is_empty() {
+                    search_resp.request_focus();
+                }
+                ui.separator();
+                let needle = search.trim().to_lowercase();
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        for nation in nations
+                            .iter()
+                            .filter(|n| n.display_name.to_lowercase().contains(&needle))
+                        {
+                            if ui
+                                .selectable_label(current == nation.id, &nation.display_name)
+                                .clicked()
+                            {
+                                picked = Some(nation.id);
+                            }
+                        }
+                    });
+            });
+        picked
+    }
+
     fn render_faction_filter_combobox(
         ui: &mut egui::Ui,
         factions: &[&crate::save::ObjectSummary],
@@ -2618,6 +2848,16 @@ impl TiseApp {
         save: &mut LoadedSave,
     ) {
         ui.heading(statics::EN_HEADING_EDIT);
+        if self.selected_group.as_deref() == Some(statics::TI_GROUP_HAB_MODULE_STATE)
+            && let Some(object_id) = self.selected_object_id
+            && hab_module_construction_completed(save, object_id) != Some(true)
+            && ui
+                .button(statics::EN_BUTTON_COMPLETE_TOMORROW)
+                .on_hover_text(statics::EN_HOVER_COMPLETE_TOMORROW)
+                .clicked()
+        {
+            self.complete_hab_module_tomorrow(save, object_id);
+        }
         ui.separator();
 
         let scroll_h = ui.available_height();
@@ -3317,6 +3557,10 @@ impl TiseApp {
                                         crate::gamedata::TEMPLATE_PROJECTS,
                                         &NAME_LIST_AVAILABLE_PROJECTS,
                                     )),
+                                    statics::TI_PROP_FINISHED_PROJECTS => Some((
+                                        crate::gamedata::TEMPLATE_PROJECTS,
+                                        &NAME_LIST_FINISHED_PROJECTS,
+                                    )),
                                     statics::TI_PROP_FINISHED_TECHS => {
                                         Some((crate::gamedata::TEMPLATE_TECHS, &NAME_LIST_TECHS))
                                     }
@@ -3335,6 +3579,22 @@ impl TiseApp {
                                         .as_deref()
                                         .map(|g| g.names(template))
                                         .filter(|c| !c.is_empty());
+                                    // Repeatable projects get one finished entry per
+                                    // completion, so duplicates are legitimate there.
+                                    let repeatable: &[String] =
+                                        if prop == statics::TI_PROP_FINISHED_PROJECTS {
+                                            game_data
+                                                .as_deref()
+                                                .map(|g| {
+                                                    g.names(
+                                                    crate::gamedata::TEMPLATE_REPEATABLE_PROJECTS,
+                                                )
+                                                })
+                                                .unwrap_or_default()
+                                        } else {
+                                            &[]
+                                        };
+                                    let repeats_ok = |n: &str| repeatable.iter().any(|r| r == n);
                                     let mut changed = false;
                                     ui.group(|ui| {
                                         ui.label(labels.title);
@@ -3344,6 +3604,8 @@ impl TiseApp {
                                             catalog,
                                             &mut self.trait_add_filter,
                                             labels,
+                                            &repeats_ok,
+                                            260.0,
                                         );
                                     });
                                     if changed {
@@ -3942,12 +4204,182 @@ fn hab_module_faction_id(save: &crate::LoadedSave, module_id: i64) -> Option<i64
         .is_relational_ref()
 }
 
+fn control_point_nation_id(save: &crate::LoadedSave, control_point_id: i64) -> Option<i64> {
+    save.get_object_value(statics::TI_GROUP_CONTROL_POINT, control_point_id)?
+        .get(statics::TI_PROP_NATION)?
+        .is_relational_ref()
+}
+
+/// Claimed regions mapped to the nations whose `claims` include them, keeping only regions
+/// claimed by more than one nation (Alien Administration is not counted). Nation IDs are sorted ascending.
+fn contested_region_claimants(save: &crate::LoadedSave) -> HashMap<i64, BTreeSet<i64>> {
+    let mut claimants: HashMap<i64, BTreeSet<i64>> = HashMap::new();
+    let nations = save
+        .index
+        .objects_by_group
+        .get(statics::TI_GROUP_NATION_STATE)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    for nation in nations {
+        let Some(props) = save.get_object_value(statics::TI_GROUP_NATION_STATE, nation.id) else {
+            continue;
+        };
+        let is_alien = matches!(
+            props.get(statics::TI_PROP_TEMPLATE_NAME),
+            Some(TiValue::String(t)) if t == statics::TI_NATION_TEMPLATE_ALIEN
+        );
+        let Some(TiValue::Array(claims)) = props.get(statics::TI_PROP_CLAIMS) else {
+            continue;
+        };
+        if is_alien {
+            continue;
+        }
+        for region_id in claims.iter().filter_map(TiValue::is_relational_ref) {
+            claimants.entry(region_id).or_default().insert(nation.id);
+        }
+    }
+    claimants.retain(|_, nations| nations.len() > 1);
+    claimants
+}
+
+enum ContestedRegionAction {
+    GoToNation(i64),
+    RemoveClaim(i64),
+}
+
+/// Shows the nations contesting a region. Returns the action the user chose, if any.
+fn render_contested_region_view(
+    ui: &mut egui::Ui,
+    save: &LoadedSave,
+    region_id: i64,
+) -> Option<ContestedRegionAction> {
+    let name_of = |id: i64| {
+        save.index
+            .id_to_display_name
+            .get(&id)
+            .map(String::as_str)
+            .unwrap_or(statics::EN_EMPTY)
+    };
+    ui.horizontal(|ui| {
+        ui.heading(statics::GROUP_CONTESTED_REGIONS);
+        ui.separator();
+        ui.label(format!("{region_id}: {}", name_of(region_id)));
+    });
+    ui.separator();
+
+    let owner = region_nation_id(save, region_id);
+    if let Some(owner) = owner {
+        ui.label(format!(
+            "{} {owner}: {}",
+            statics::EN_LABEL_REGION_OWNER,
+            name_of(owner)
+        ));
+    }
+
+    let claimants = contested_region_claimants(save)
+        .remove(&region_id)
+        .unwrap_or_default();
+    ui.label(format!(
+        "{} ({})",
+        statics::EN_LABEL_CONTESTING_NATIONS,
+        claimants.len()
+    ));
+    let mut action = None;
+    for nation_id in claimants {
+        ui.horizontal(|ui| {
+            if ui.small_button(statics::EN_BTN_GO).clicked() {
+                action = Some(ContestedRegionAction::GoToNation(nation_id));
+            }
+            let is_owner = Some(nation_id) == owner;
+            if ui
+                .add_enabled(
+                    !is_owner,
+                    egui::Button::new(statics::EN_BTN_REMOVE_CLAIM).small(),
+                )
+                .on_disabled_hover_text(statics::EN_HINT_OWNER_CLAIM_LOCKED)
+                .clicked()
+            {
+                action = Some(ContestedRegionAction::RemoveClaim(nation_id));
+            }
+            let owner_tag = if is_owner {
+                statics::EN_TAG_REGION_OWNER
+            } else {
+                ""
+            };
+            ui.label(format!("{nation_id}: {}{owner_tag}", name_of(nation_id)));
+        });
+    }
+    action
+}
+
+fn region_nation_id(save: &crate::LoadedSave, region_id: i64) -> Option<i64> {
+    save.get_object_value(statics::TI_GROUP_REGION_STATE, region_id)?
+        .get(statics::TI_PROP_NATION)?
+        .is_relational_ref()
+}
+
 fn hab_module_construction_completed(save: &crate::LoadedSave, module_id: i64) -> Option<bool> {
     let module_val = save.get_object_value(statics::TI_GROUP_HAB_MODULE_STATE, module_id)?;
     match module_val.get(statics::TI_PROP_CONSTRUCTION_COMPLETED)? {
         crate::TiValue::Bool(b) => Some(*b),
         _ => None,
     }
+}
+
+/// Number of days in `month` (1-12) of `year`, Gregorian.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Formats the in-game date plus one day as a `completionDate` string, keeping the
+/// time of day. Returns `None` for out-of-range fields.
+fn next_day_date_string(
+    (year, month, day): (i64, i64, i64),
+    (hour, minute, second): (i64, i64, i64),
+) -> Option<String> {
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    let (mut y, mut m, mut d) = (year, month, day + 1);
+    if d > days_in_month(y, m) {
+        d = 1;
+        m += 1;
+        if m > 12 {
+            m = 1;
+            y += 1;
+        }
+    }
+    Some(format!(
+        "{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.0000000"
+    ))
+}
+
+/// Reads `TITimeState.currentDateTime` and returns that moment plus one day, in the
+/// format used by `TIHabModuleState.completionDate`.
+fn in_game_tomorrow(save: &crate::LoadedSave) -> Option<String> {
+    let group = save
+        .index
+        .objects_by_group
+        .keys()
+        .find(|g| LoadedSave::group_display_name(g) == statics::TI_GROUP_TIME_STATE)?;
+    let id = save.index.objects_by_group.get(group)?.first()?.id;
+    let now = save
+        .get_object_value(group, id)?
+        .get(statics::TI_PROP_CURRENT_DATE_TIME)?
+        .as_object()?;
+    let field = |name: &str| match now.get(name)? {
+        TiValue::Number(n) => n.as_i64(),
+        _ => None,
+    };
+    next_day_date_string(
+        (field("year")?, field("month")?, field("day")?),
+        (field("hour")?, field("minute")?, field("second")?),
+    )
 }
 
 fn array_of_relational_refs(val: &TiValue) -> Option<Vec<i64>> {
@@ -4247,6 +4679,606 @@ impl TiseApp {
         }
     }
 
+    /// Right-hand view of the virtual "Finished Projects" group: edits one faction's
+    /// `finishedProjectNames`, recording the change as an edit of the faction itself.
+    fn render_finished_projects_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        save: &mut LoadedSave,
+        faction_id: i64,
+    ) {
+        let faction_group = statics::TI_GROUP_FACTION_STATE;
+        let prop = statics::TI_PROP_FINISHED_PROJECTS;
+        let mut factions: Vec<(i64, String)> = save
+            .index
+            .objects_by_group
+            .get(statics::TI_GROUP_FACTION_STATE)
+            .map(|v| v.iter().map(|o| (o.id, o.display_name.clone())).collect())
+            .unwrap_or_default();
+        factions.sort_by_key(|(_, n)| n.to_lowercase());
+        let faction_name = save
+            .index
+            .id_to_display_name
+            .get(&faction_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut picked = faction_id;
+        ui.horizontal(|ui| {
+            ui.heading(statics::GROUP_FINISHED_PROJECTS);
+            ui.separator();
+            egui::ComboBox::from_id_salt("finished_projects_faction")
+                .selected_text(faction_name)
+                .show_ui(ui, |ui| {
+                    for (id, name) in &factions {
+                        ui.selectable_value(&mut picked, *id, name);
+                    }
+                });
+            ui.separator();
+            ui.label(format!("ID {faction_id}"));
+        });
+        ui.separator();
+        if picked != faction_id {
+            self.select_object_user(statics::GROUP_FINISHED_PROJECTS, picked);
+            return;
+        }
+
+        let before = save
+            .get_object_value(faction_group, faction_id)
+            .and_then(|o| o.get(prop))
+            .cloned();
+        let Some(TiValue::Array(arr)) = &before else {
+            ui.label(statics::EN_FINISHED_PROJECTS_MISSING);
+            return;
+        };
+        if !arr.iter().all(|v| matches!(v, TiValue::String(_))) {
+            ui.label(statics::EN_FINISHED_PROJECTS_MISSING);
+            return;
+        }
+        // Edits stay in a draft until Apply is clicked.
+        let mut staged = match &self.finished_projects_draft {
+            Some((id, draft)) if *id == faction_id => draft.clone(),
+            _ => arr.clone(),
+        };
+
+        let game_data = self.game_data_snapshot();
+        let catalog = game_data
+            .as_deref()
+            .map(|g| g.names(crate::gamedata::TEMPLATE_PROJECTS))
+            .filter(|c| !c.is_empty());
+        let repeatable: &[String] = game_data
+            .as_deref()
+            .map(|g| g.names(crate::gamedata::TEMPLATE_REPEATABLE_PROJECTS))
+            .unwrap_or_default();
+        let repeats_ok = |n: &str| repeatable.iter().any(|r| r == n);
+
+        // Fill the rest of the window; leave room for the group frames.
+        let summary_height = 130.0;
+        let pane_height = (ui.available_height() - 24.0 - summary_height - 32.0).max(200.0);
+        Self::render_trait_editor(
+            ui,
+            &mut staged,
+            catalog,
+            &mut self.trait_add_filter,
+            &NAME_LIST_FINISHED_PROJECTS,
+            &repeats_ok,
+            pane_height,
+        );
+
+        // Times each repeatable project was completed, in order of first appearance.
+        let mut repeat_counts: Vec<(String, usize)> = Vec::new();
+        for name in staged.iter().filter_map(TiValue::as_str) {
+            if !repeats_ok(name) {
+                continue;
+            }
+            match repeat_counts.iter_mut().find(|(n, _)| n == name) {
+                Some((_, count)) => *count += 1,
+                None => repeat_counts.push((name.to_string(), 1)),
+            }
+        }
+        let mut count_edits: Vec<(String, usize, usize)> = Vec::new();
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+            ui.strong(format!(
+                "{} ({})",
+                statics::EN_PROJECT_REPEATABLE,
+                repeat_counts.len()
+            ));
+            ui.weak(statics::EN_PROJECT_REPEATABLE_HINT);
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("finished_repeatable_counts")
+                .max_height(summary_height - 70.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if repeat_counts.is_empty() {
+                        ui.weak(statics::EN_PROJECT_REPEATABLE_EMPTY);
+                    }
+                    egui::Grid::new("finished_repeatable_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 2.0])
+                        .show(ui, |ui| {
+                            for (name, count) in &repeat_counts {
+                                ui.label(name);
+                                // Minimum 1: use the list above to remove a project outright.
+                                let mut edited = *count;
+                                if ui
+                                    .add(egui::DragValue::new(&mut edited).range(1..=9999))
+                                    .changed()
+                                    && edited != *count
+                                {
+                                    count_edits.push((name.clone(), *count, edited));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+        for (name, old, new) in count_edits {
+            if new > old {
+                staged.extend((old..new).map(|_| TiValue::String(name.clone())));
+            } else {
+                // Drop the surplus entries from the end of the list.
+                for _ in new..old {
+                    if let Some(pos) = staged.iter().rposition(|v| v.as_str() == Some(&name)) {
+                        staged.remove(pos);
+                    }
+                }
+            }
+        }
+
+        let dirty = staged != *arr;
+        let mut apply = false;
+        ui.horizontal(|ui| {
+            apply = ui
+                .add_enabled(dirty, egui::Button::new(statics::EN_BTN_APPLY))
+                .clicked();
+            if ui
+                .add_enabled(dirty, egui::Button::new(statics::EN_BTN_REVERT))
+                .clicked()
+            {
+                staged = arr.clone();
+            }
+            if dirty {
+                ui.weak(statics::EN_PROJECT_UNAPPLIED);
+            }
+        });
+        if !apply {
+            self.finished_projects_draft = (staged != *arr).then_some((faction_id, staged));
+            return;
+        }
+        self.finished_projects_draft = None;
+
+        let after = TiValue::Array(staged);
+        let Some(obj) = save.get_object_value_mut(faction_group, faction_id) else {
+            self.last_error = Some(statics::EN_ERR_LOCATE_SELECTED_OBJECT.to_string());
+            return;
+        };
+        obj.insert(prop.to_string(), after.clone());
+        save.rebuild_index();
+        save.refresh_dirty();
+
+        let desc = format!(
+            "{} {}: {}",
+            statics::EN_SORT_ID,
+            faction_id,
+            Self::describe_change(prop, before.as_ref(), Some(&after))
+        );
+        self.record_action(EditAction {
+            group: faction_group.to_string(),
+            object_id: faction_id,
+            prop: prop.to_string(),
+            before,
+            after: Some(after),
+            description: desc.clone(),
+        });
+        self.status = desc;
+        self.last_error = None;
+    }
+
+    /// Right-hand view of the virtual "Faction Effects" group: edits one faction's entry of
+    /// TIEffectsState.factionEffectsNames, recording the change as an edit of that property.
+    fn render_faction_effects_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        save: &mut LoadedSave,
+        faction_id: i64,
+    ) {
+        let prop = statics::TI_PROP_FACTION_EFFECTS_NAMES;
+        let Some(effects_group) = Self::effects_state_group(save) else {
+            return;
+        };
+        let effects_id = save
+            .index
+            .objects_by_group
+            .get(&effects_group)
+            .and_then(|v| v.first())
+            .map(|o| o.id);
+        let mut factions: Vec<(i64, String)> = save
+            .index
+            .objects_by_group
+            .get(statics::TI_GROUP_FACTION_STATE)
+            .map(|v| v.iter().map(|o| (o.id, o.display_name.clone())).collect())
+            .unwrap_or_default();
+        factions.sort_by_key(|(_, n)| n.to_lowercase());
+        let faction_name = save
+            .index
+            .id_to_display_name
+            .get(&faction_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut picked = faction_id;
+        ui.horizontal(|ui| {
+            ui.heading(statics::GROUP_FACTION_EFFECTS);
+            ui.separator();
+            egui::ComboBox::from_id_salt("faction_effects_faction")
+                .selected_text(faction_name)
+                .show_ui(ui, |ui| {
+                    for (id, name) in &factions {
+                        ui.selectable_value(&mut picked, *id, name);
+                    }
+                });
+            ui.separator();
+            ui.label(format!("ID {faction_id}"));
+        });
+        ui.separator();
+        if picked != faction_id {
+            self.select_object_user(statics::GROUP_FACTION_EFFECTS, picked);
+            return;
+        }
+
+        let before = effects_id
+            .and_then(|id| save.get_object_value(&effects_group, id))
+            .and_then(|o| o.get(prop))
+            .cloned();
+        let (Some(effects_id), Some(TiValue::Array(arr))) = (effects_id, &before) else {
+            ui.label(statics::EN_FACTION_EFFECTS_MISSING);
+            return;
+        };
+        let entry_index = arr.iter().position(|e| {
+            e.get(statics::TI_FIELD_KEY_CAP)
+                .and_then(TiValue::is_relational_ref)
+                == Some(faction_id)
+        });
+        let Some(entry_index) = entry_index else {
+            ui.label(statics::EN_FACTION_EFFECTS_MISSING);
+            return;
+        };
+        let Some(current) = arr[entry_index]
+            .get(statics::TI_FIELD_VALUE_CAP)
+            .and_then(TiValue::as_object)
+        else {
+            ui.label(statics::EN_FACTION_EFFECTS_MISSING);
+            return;
+        };
+        // Edits stay in a draft until Apply is clicked.
+        let mut staged = match &self.faction_effects_draft {
+            Some((id, draft)) if *id == faction_id => draft.clone(),
+            _ => current.clone(),
+        };
+
+        let game_data = self.game_data_snapshot();
+        let catalog = game_data
+            .as_deref()
+            .filter(|g| !g.names(crate::gamedata::TEMPLATE_EFFECTS).is_empty());
+
+        let dirty = staged != *current;
+        // Applied changes that differ from the loaded state can be reverted too.
+        let baseline = self
+            .faction_effects_baseline
+            .get(&faction_id)
+            .filter(|b| *b != current)
+            .cloned();
+        let mut apply = false;
+        ui.horizontal(|ui| {
+            apply = ui
+                .add_enabled(dirty, egui::Button::new(statics::EN_BTN_APPLY))
+                .clicked();
+            if ui
+                .add_enabled(
+                    dirty || baseline.is_some(),
+                    egui::Button::new(statics::EN_BTN_REVERT),
+                )
+                .clicked()
+            {
+                // First undo unapplied edits, then stage the loaded state.
+                staged = match (dirty, baseline) {
+                    (false, Some(b)) => b,
+                    _ => current.clone(),
+                };
+            }
+            if dirty {
+                ui.weak(statics::EN_PROJECT_UNAPPLIED);
+            }
+            if catalog.is_none() {
+                ui.weak(statics::EN_FACTION_EFFECTS_NO_CATALOG);
+            }
+        });
+        ui.weak(statics::EN_FACTION_EFFECTS_HINT);
+        ui.separator();
+
+        // One collapsible group per context, in name order.
+        let mut contexts: Vec<String> = staged.keys().cloned().collect();
+        contexts.sort_by_key(|c| c.to_lowercase());
+        let mut remove_context: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("faction_effects_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for ctx in &contexts {
+                    let unknown_ctx = catalog.is_some_and(|g| g.context_effects(ctx).is_empty());
+                    let list = staged
+                        .get(ctx)
+                        .and_then(TiValue::as_array)
+                        .map(<[_]>::to_vec);
+                    let count = list.as_ref().map_or(0, Vec::len);
+                    let mut title = egui::RichText::new(format!("{ctx} ({count})"));
+                    if unknown_ctx {
+                        title = title.color(egui::Color32::ORANGE);
+                    }
+                    let header = egui::CollapsingHeader::new(title)
+                        .id_salt(("faction_effects_ctx", ctx))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let Some(mut names) = list else {
+                                ui.weak(statics::EN_FACTION_EFFECTS_NOT_LIST);
+                                return;
+                            };
+                            let mut changed = false;
+                            let mut remove: Option<usize> = None;
+                            let mut set_count: Option<(String, usize)> = None;
+                            ui.horizontal_wrapped(|ui| {
+                                for (i, v) in names.iter().enumerate() {
+                                    let Some(name) = v.as_str() else {
+                                        continue;
+                                    };
+                                    let stackable =
+                                        catalog.is_some_and(|g| g.effect_stackable(name));
+                                    // Stackable effects collapse into one chip at their first
+                                    // occurrence, with an editable occurrence count.
+                                    let mut occurrences = 1;
+                                    if stackable {
+                                        if names[..i].iter().any(|p| p.as_str() == Some(name)) {
+                                            continue;
+                                        }
+                                        occurrences = names
+                                            .iter()
+                                            .filter(|p| p.as_str() == Some(name))
+                                            .count();
+                                    }
+                                    let valid_in: Option<&[String]> =
+                                        catalog.and_then(|g| g.effect_contexts(name));
+                                    let mut text = egui::RichText::new(if stackable {
+                                        name.to_string()
+                                    } else {
+                                        format!("{name}  \u{2715}")
+                                    });
+                                    let mut tip = None;
+                                    if !stackable
+                                        && names[..i].iter().any(|p| p.as_str() == Some(name))
+                                    {
+                                        text = text.color(egui::Color32::LIGHT_RED);
+                                        tip = Some(statics::EN_TRAIT_DUPLICATE);
+                                    } else if catalog.is_some() && valid_in.is_none() {
+                                        text = text.color(egui::Color32::ORANGE);
+                                        tip = Some(statics::EN_FACTION_EFFECTS_UNKNOWN);
+                                    } else if valid_in.is_some_and(|c| !c.contains(ctx)) {
+                                        text = text.color(egui::Color32::ORANGE);
+                                        tip = Some(statics::EN_FACTION_EFFECTS_WRONG_CONTEXT);
+                                    }
+                                    if stackable {
+                                        // Chip with the editable count inside; the cross drops them all.
+                                        let widget = ui.visuals().widgets.inactive;
+                                        let mut count = occurrences;
+                                        let mut drop_all = false;
+                                        let chip = egui::Frame::new()
+                                            .fill(widget.weak_bg_fill)
+                                            .corner_radius(widget.corner_radius)
+                                            .inner_margin(egui::Margin::symmetric(6, 2))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    // Reserve the bordered field's full height up front so
+                                                    // the items placed before it centre against it.
+                                                    let border = 4.0;
+                                                    ui.set_min_height(
+                                                        ui.spacing().interact_size.y + 2.0 * border,
+                                                    );
+                                                    let label = ui.label(text);
+                                                    egui::Frame::new()
+                                                        .stroke(egui::Stroke::new(
+                                                            border,
+                                                            ui.visuals()
+                                                                .widgets
+                                                                .noninteractive
+                                                                .bg_stroke
+                                                                .color,
+                                                        ))
+                                                        .corner_radius(widget.corner_radius)
+                                                        .show(ui, |ui| {
+                                                            ui.add(
+                                                                egui::DragValue::new(&mut count)
+                                                                    .range(0..=9999),
+                                                            );
+                                                        });
+                                                    drop_all = ui
+                                                        .add(
+                                                            egui::Button::new("\u{2715}")
+                                                                .frame(false),
+                                                        )
+                                                        .clicked();
+                                                    label
+                                                })
+                                                .inner
+                                            });
+                                        if let Some(tip) = tip {
+                                            chip.inner.on_hover_text(tip);
+                                        }
+                                        if drop_all {
+                                            set_count = Some((name.to_string(), 0));
+                                        } else if count != occurrences {
+                                            set_count = Some((name.to_string(), count));
+                                        }
+                                    } else {
+                                        let mut resp = ui.button(text);
+                                        if let Some(tip) = tip {
+                                            resp = resp.on_hover_text(tip);
+                                        }
+                                        if resp.clicked() {
+                                            remove = Some(i);
+                                        }
+                                    }
+                                }
+                            });
+                            if let Some(i) = remove {
+                                names.remove(i);
+                                changed = true;
+                            }
+                            if let Some((e, count)) = set_count {
+                                // Keep the stack at its first position.
+                                let at = names.iter().position(|p| p.as_str() == Some(&e));
+                                names.retain(|p| p.as_str() != Some(&e));
+                                let at = at.unwrap_or(names.len()).min(names.len());
+                                for _ in 0..count {
+                                    names.insert(at, TiValue::String(e.clone()));
+                                }
+                                changed = true;
+                            }
+
+                            // Add: pick from this context's effects, or type a name.
+                            let mut add: Option<String> = None;
+                            ui.horizontal(|ui| {
+                                if let Some(g) = catalog {
+                                    egui::ComboBox::from_id_salt(("faction_effects_add", ctx))
+                                        .selected_text(statics::EN_FACTION_EFFECTS_ADD)
+                                        .show_ui(ui, |ui| {
+                                            for e in g.context_effects(ctx) {
+                                                let present = !g.effect_stackable(e)
+                                                    && names.iter().any(|n| n.as_str() == Some(e));
+                                                if !present
+                                                    && ui.selectable_label(false, e).clicked()
+                                                {
+                                                    add = Some(e.clone());
+                                                }
+                                            }
+                                        });
+                                } else {
+                                    let id = ui.make_persistent_id(("faction_effects_text", ctx));
+                                    let mut typed: String =
+                                        ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut typed)
+                                            .hint_text(statics::EN_FACTION_EFFECTS_ADD),
+                                    );
+                                    if ui.button(statics::EN_FACTION_EFFECTS_ADD).clicked()
+                                        && !typed.trim().is_empty()
+                                    {
+                                        add = Some(typed.trim().to_string());
+                                        typed.clear();
+                                    }
+                                    ui.data_mut(|d| d.insert_temp(id, typed));
+                                }
+                            });
+                            if let Some(e) = add {
+                                names.push(TiValue::String(e));
+                                changed = true;
+                            }
+                            if changed {
+                                staged.insert(ctx.clone(), TiValue::Array(names));
+                            }
+                        });
+                    header.header_response.context_menu(|ui| {
+                        if ui
+                            .button(statics::EN_FACTION_EFFECTS_REMOVE_CONTEXT)
+                            .clicked()
+                        {
+                            remove_context = Some(ctx.clone());
+                            ui.close();
+                        }
+                    });
+                }
+
+                // Add a context this faction doesn't have yet.
+                ui.separator();
+                let mut new_context: Option<String> = None;
+                ui.horizontal(|ui| {
+                    ui.label(statics::EN_FACTION_EFFECTS_NEW_CONTEXT);
+                    if let Some(g) = catalog {
+                        egui::ComboBox::from_id_salt("faction_effects_new_context")
+                            .selected_text(statics::EN_FACTION_EFFECTS_ADD)
+                            .show_ui(ui, |ui| {
+                                for c in g.effect_context_names() {
+                                    if !staged.contains_key(c)
+                                        && ui.selectable_label(false, c).clicked()
+                                    {
+                                        new_context = Some(c.clone());
+                                    }
+                                }
+                            });
+                    } else {
+                        let id = ui.make_persistent_id("faction_effects_new_context_text");
+                        let mut typed: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+                        ui.add(egui::TextEdit::singleline(&mut typed));
+                        if ui.button(statics::EN_FACTION_EFFECTS_ADD).clicked()
+                            && !typed.trim().is_empty()
+                            && !staged.contains_key(typed.trim())
+                        {
+                            new_context = Some(typed.trim().to_string());
+                            typed.clear();
+                        }
+                        ui.data_mut(|d| d.insert_temp(id, typed));
+                    }
+                });
+                if let Some(c) = new_context {
+                    staged.insert(c, TiValue::Array(Vec::new()));
+                }
+            });
+        if let Some(c) = remove_context {
+            staged.shift_remove(&c);
+        }
+
+        if !apply {
+            self.faction_effects_draft = (staged != *current).then_some((faction_id, staged));
+            return;
+        }
+        self.faction_effects_baseline
+            .entry(faction_id)
+            .or_insert_with(|| current.clone());
+        let parsed = TiValue::Object(staged);
+        self.faction_effects_draft = None;
+
+        let mut after_arr = arr.clone();
+        if let Some(entry) = after_arr[entry_index].as_object_mut() {
+            entry.insert(statics::TI_FIELD_VALUE_CAP.to_string(), parsed);
+        }
+        let after = TiValue::Array(after_arr);
+        let Some(obj) = save.get_object_value_mut(&effects_group, effects_id) else {
+            self.last_error = Some(statics::EN_ERR_LOCATE_SELECTED_OBJECT.to_string());
+            return;
+        };
+        obj.insert(prop.to_string(), after.clone());
+        save.rebuild_index();
+        save.refresh_dirty();
+
+        let desc = format!(
+            "{} {}: {}",
+            statics::EN_SORT_ID,
+            effects_id,
+            Self::describe_change(prop, before.as_ref(), Some(&after))
+        );
+        self.record_action(EditAction {
+            group: effects_group,
+            object_id: effects_id,
+            prop: prop.to_string(),
+            before,
+            after: Some(after),
+            description: desc.clone(),
+        });
+        self.status = desc;
+        self.last_error = None;
+    }
+
     /// Chip-style editor for `traitTemplateNames`: click a trait to remove it,
     /// search the game's trait list to add one. `catalog` is `None` when no game
     /// folder is configured; free-text add still works then. Returns true if
@@ -4257,6 +5289,8 @@ impl TiseApp {
         catalog: Option<&[String]>,
         filter: &mut String,
         labels: &NameListLabels,
+        repeats_ok: &dyn Fn(&str) -> bool,
+        pane_height: f32,
     ) -> bool {
         let mut changed = false;
         let current: Vec<String> = arr
@@ -4264,25 +5298,33 @@ impl TiseApp {
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect();
 
-        const PANE_HEIGHT: f32 = 200.0;
+        // Scroll areas sit below a ~3-line header inside the group.
+        let list_height = pane_height - 60.0;
         let mut remove: Option<usize> = None;
         let mut add: Option<String> = None;
 
         // Two side-by-side panes: what the councillor has, and what can be added.
         ui.columns(2, |cols| {
             cols[0].group(|ui| {
-                ui.strong(format!("{} ({})", labels.current, current.len()));
+                let shown = current
+                    .iter()
+                    .filter(|n| !(labels.hide_repeatable && repeats_ok(n)))
+                    .count();
+                ui.strong(format!("{} ({})", labels.current, shown));
                 ui.weak(labels.remove_hint);
                 ui.separator();
                 egui::ScrollArea::vertical()
                     .id_salt("trait_current")
-                    .min_scrolled_height(PANE_HEIGHT)
-                    .max_height(PANE_HEIGHT)
+                    .min_scrolled_height(list_height)
+                    .max_height(list_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             for (i, name) in current.iter().enumerate() {
-                                let duplicate = current[..i].contains(name);
+                                if labels.hide_repeatable && repeats_ok(name) {
+                                    continue;
+                                }
+                                let duplicate = current[..i].contains(name) && !repeats_ok(name);
                                 let unknown = catalog.is_some_and(|c| !c.contains(name));
                                 let mut text = egui::RichText::new(format!("{name}  \u{2715}"));
                                 let mut tip = None;
@@ -4318,13 +5360,13 @@ impl TiseApp {
                 if let Some(catalog) = catalog {
                     egui::ScrollArea::vertical()
                         .id_salt("trait_picker")
-                        .min_scrolled_height(PANE_HEIGHT - 28.0)
-                        .max_height(PANE_HEIGHT - 28.0)
+                        .min_scrolled_height(list_height - 28.0)
+                        .max_height(list_height - 28.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             for name in catalog
                                 .iter()
-                                .filter(|n| !current.contains(n))
+                                .filter(|n| !current.contains(n) || repeats_ok(n))
                                 .filter(|n| needle.is_empty() || n.to_lowercase().contains(&needle))
                             {
                                 let row = egui::Button::new(format!("+  {name}"))
@@ -4658,6 +5700,22 @@ impl eframe::App for TiseApp {
 
         // Match Python UX: groups sorted by display name (namespace stripped).
         groups.sort_by_key(|g| LoadedSave::group_display_name(g).to_lowercase());
+
+        // Virtual group: a per-faction view of finishedProjectNames.
+        if objects_by_group.contains_key(statics::TI_GROUP_FACTION_STATE) {
+            groups.push(statics::GROUP_FINISHED_PROJECTS.to_string());
+        }
+        // Virtual group: regions claimed by more than one nation.
+        if objects_by_group.contains_key(statics::TI_GROUP_REGION_STATE)
+            && objects_by_group.contains_key(statics::TI_GROUP_NATION_STATE)
+        {
+            groups.push(statics::GROUP_CONTESTED_REGIONS.to_string());
+        }
+        // Virtual group: factionEffectsNames, split out of TIEffectsState.
+        let effects_group = Self::effects_state_group(&save);
+        if effects_group.is_some() {
+            groups.push(statics::GROUP_FACTION_EFFECTS.to_string());
+        }
 
         if self.search_ref_browser_open {
             let mut open = self.search_ref_browser_open;
@@ -5248,6 +6306,11 @@ impl eframe::App for TiseApp {
                 });
             });
 
+        // Leaving TINationState resets its nation dropdown search.
+        if self.selected_group.as_deref() != Some(statics::TI_GROUP_NATION_STATE) {
+            self.nation_state_search.clear();
+        }
+
         let mut org_add_faction_request: Option<i64> = None;
 
         // Singleton groups (e.g. TIGlobalResearchState) have nothing to pick from, so
@@ -5262,7 +6325,23 @@ impl eframe::App for TiseApp {
             self.select_object_internal(group, *id, false, false, false);
         }
 
-        if singleton_object.is_none() {
+        // Finished Projects picks its faction from the top bar instead.
+        let finished_projects_selected =
+            self.selected_group.as_deref() == Some(statics::GROUP_FINISHED_PROJECTS);
+
+        let faction_effects_selected =
+            self.selected_group.as_deref() == Some(statics::GROUP_FACTION_EFFECTS);
+
+        // Singleton selection must not hijack the virtual groups.
+        // Nations pick from a dropdown in the header instead.
+        let nation_state_selected =
+            self.selected_group.as_deref() == Some(statics::TI_GROUP_NATION_STATE);
+
+        if singleton_object.is_none()
+            && !finished_projects_selected
+            && !faction_effects_selected
+            && !nation_state_selected
+        {
             egui::Panel::left("objects_panel")
                 .resizable(true)
                 .default_size(360.0)
@@ -5270,19 +6349,96 @@ impl eframe::App for TiseApp {
                     ui.heading(statics::EN_HEADING_OBJECTS);
                     ui.separator();
 
-                    ui.horizontal(|ui| {
-                        ui.label(statics::EN_LABEL_SORT);
-                        ui.selectable_value(
-                            &mut self.sort_objects_by_id,
-                            false,
-                            statics::EN_SORT_NAME,
+                    if self.selected_group.as_deref() == Some(statics::TI_GROUP_CONTROL_POINT) {
+                        // Control points replace the sort row with a nation dropdown.
+                        let mut nations: Vec<_> = objects_by_group
+                            .get(statics::TI_GROUP_NATION_STATE)
+                            .map(|v| v.iter().collect())
+                            .unwrap_or_default();
+                        nations.sort_by_key(|n: &&crate::save::ObjectSummary| {
+                            n.display_name.to_lowercase()
+                        });
+                        Self::render_nation_filter_combobox(
+                            ui,
+                            &nations,
+                            &mut self.control_point_nation_filter,
+                            &mut self.control_point_nation_search,
+                            id_to_display_name,
+                            "control_point_nation_filter",
                         );
-                        ui.selectable_value(
-                            &mut self.sort_objects_by_id,
-                            true,
-                            statics::EN_SORT_ID,
+                    } else if self.selected_group.as_deref() == Some(statics::TI_GROUP_REGION_STATE)
+                        || self.selected_group.as_deref() == Some(statics::GROUP_CONTESTED_REGIONS)
+                    {
+                        let contested_selected = self.selected_group.as_deref()
+                            == Some(statics::GROUP_CONTESTED_REGIONS);
+                        if !contested_selected {
+                            ui.horizontal(|ui| {
+                                ui.label(statics::EN_LABEL_SORT);
+                                ui.selectable_value(
+                                    &mut self.sort_objects_by_id,
+                                    false,
+                                    statics::EN_SORT_NAME,
+                                );
+                                ui.selectable_value(
+                                    &mut self.sort_objects_by_id,
+                                    true,
+                                    statics::EN_SORT_ID,
+                                );
+                            });
+                        }
+                        let mut nations: Vec<_> = objects_by_group
+                            .get(statics::TI_GROUP_NATION_STATE)
+                            .map(|v| v.iter().collect())
+                            .unwrap_or_default();
+                        if contested_selected {
+                            // Only offer nations that actually contest a region.
+                            let contesting: BTreeSet<i64> = contested_region_claimants(&save)
+                                .into_values()
+                                .flatten()
+                                .collect();
+                            nations.retain(|n: &&crate::save::ObjectSummary| {
+                                contesting.contains(&n.id)
+                            });
+                        }
+                        nations.sort_by_key(|n: &&crate::save::ObjectSummary| {
+                            n.display_name.to_lowercase()
+                        });
+                        let (filter, search, salt) = if contested_selected {
+                            (
+                                &mut self.contested_region_nation_filter,
+                                &mut self.contested_region_nation_search,
+                                "contested_region_nation_filter",
+                            )
+                        } else {
+                            (
+                                &mut self.region_nation_filter,
+                                &mut self.region_nation_search,
+                                "region_nation_filter",
+                            )
+                        };
+                        Self::render_nation_filter_combobox(
+                            ui,
+                            &nations,
+                            filter,
+                            search,
+                            id_to_display_name,
+                            salt,
                         );
-                    });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(statics::EN_LABEL_SORT);
+                            ui.selectable_value(
+                                &mut self.sort_objects_by_id,
+                                false,
+                                statics::EN_SORT_NAME,
+                            );
+                            ui.selectable_value(
+                                &mut self.sort_objects_by_id,
+                                true,
+                                statics::EN_SORT_ID,
+                            );
+                        });
+                    }
                     ui.separator();
 
                     let Some(group) = self.selected_group.clone() else {
@@ -5429,11 +6585,25 @@ impl eframe::App for TiseApp {
                     }
 
                     let mut objects: Vec<_> = objects_by_group
-                        .get(&group)
+                        .get(if group == statics::GROUP_CONTESTED_REGIONS {
+                            statics::TI_GROUP_REGION_STATE
+                        } else {
+                            group.as_str()
+                        })
                         .map(|v| v.iter().collect())
                         .unwrap_or_default();
 
-                    if self.sort_objects_by_id {
+                    if group == statics::GROUP_CONTESTED_REGIONS {
+                        let contested = contested_region_claimants(&save);
+                        objects.retain(|obj| {
+                            contested.get(&obj.id).is_some_and(|nations| {
+                                self.contested_region_nation_filter
+                                    .is_none_or(|id| nations.contains(&id))
+                            })
+                        });
+                    }
+
+                    if self.sort_objects_by_id && group != statics::GROUP_CONTESTED_REGIONS {
                         objects.sort_by_key(|o| o.id);
                     } else {
                         objects.sort_by_key(|o| o.display_name.to_lowercase());
@@ -5443,6 +6613,20 @@ impl eframe::App for TiseApp {
                         && let Some(faction_id) = self.hab_faction_filter
                     {
                         objects.retain(|obj| hab_faction_id(&save, obj.id) == Some(faction_id));
+                    }
+
+                    if group == statics::TI_GROUP_CONTROL_POINT
+                        && let Some(nation_id) = self.control_point_nation_filter
+                    {
+                        objects.retain(|obj| {
+                            control_point_nation_id(&save, obj.id) == Some(nation_id)
+                        });
+                    }
+
+                    if group == statics::TI_GROUP_REGION_STATE
+                        && let Some(nation_id) = self.region_nation_filter
+                    {
+                        objects.retain(|obj| region_nation_id(&save, obj.id) == Some(nation_id));
                     }
 
                     if group == statics::TI_GROUP_COUNCILOR_STATE
@@ -5556,20 +6740,102 @@ impl eframe::App for TiseApp {
                 ui.label(statics::EN_SELECT_GROUP_LEFT);
                 return;
             };
+            if group == statics::GROUP_FINISHED_PROJECTS && self.selected_object_id.is_none() {
+                // No object list for this group: start on the first faction by name.
+                let first = save
+                    .index
+                    .objects_by_group
+                    .get(statics::TI_GROUP_FACTION_STATE)
+                    .and_then(|v| v.iter().min_by_key(|o| o.display_name.to_lowercase()))
+                    .map(|o| o.id);
+                if let Some(id) = first {
+                    self.select_object_user(&group, id);
+                }
+            }
+            if group == statics::GROUP_FACTION_EFFECTS && self.selected_object_id.is_none() {
+                // No object list for this group: start on the first faction by name.
+                let first = save
+                    .index
+                    .objects_by_group
+                    .get(statics::TI_GROUP_FACTION_STATE)
+                    .and_then(|v| v.iter().min_by_key(|o| o.display_name.to_lowercase()))
+                    .map(|o| o.id);
+                if let Some(id) = first {
+                    self.select_object_user(&group, id);
+                }
+            }
+            if group == statics::TI_GROUP_NATION_STATE && self.selected_object_id.is_none() {
+                // No object list for this group: start on the first nation by name.
+                let first = save
+                    .index
+                    .objects_by_group
+                    .get(statics::TI_GROUP_NATION_STATE)
+                    .and_then(|v| v.iter().min_by_key(|o| o.display_name.to_lowercase()))
+                    .map(|o| o.id);
+                if let Some(id) = first {
+                    self.select_object_user(&group, id);
+                }
+            }
             let Some(object_id) = self.selected_object_id else {
                 ui.label(statics::EN_SELECT_OBJECT);
                 return;
             };
 
+            if group == statics::GROUP_FINISHED_PROJECTS {
+                self.render_finished_projects_view(ui, &mut save, object_id);
+                return;
+            }
+            if group == statics::GROUP_FACTION_EFFECTS {
+                self.render_faction_effects_view(ui, &mut save, object_id);
+                return;
+            }
+
+            if group == statics::GROUP_CONTESTED_REGIONS {
+                match render_contested_region_view(ui, &save, object_id) {
+                    Some(ContestedRegionAction::GoToNation(nation_id)) => {
+                        self.select_object_programmatic(
+                            statics::TI_GROUP_NATION_STATE,
+                            nation_id,
+                            true,
+                            true,
+                        );
+                    }
+                    Some(ContestedRegionAction::RemoveClaim(nation_id)) => {
+                        self.remove_nation_claim(&mut save, nation_id, object_id);
+                    }
+                    None => {}
+                }
+                return;
+            }
             let value_obj = save.get_object_value(&group, object_id).cloned();
             let Some(value_obj) = value_obj else {
                 ui.colored_label(egui::Color32::RED, statics::EN_ERR_OBJECT_VALUE_MISSING);
                 return;
             };
 
+            let mut nation_pick: Option<i64> = None;
             ui.horizontal(|ui| {
                 ui.heading(LoadedSave::group_display_name(&group));
                 ui.separator();
+                if group == statics::TI_GROUP_NATION_STATE {
+                    let mut nations: Vec<_> = save
+                        .index
+                        .objects_by_group
+                        .get(statics::TI_GROUP_NATION_STATE)
+                        .map(|v| v.iter().collect())
+                        .unwrap_or_default();
+                    nations.sort_by_key(|n: &&crate::save::ObjectSummary| {
+                        n.display_name.to_lowercase()
+                    });
+                    nation_pick = Self::render_nation_picker_combobox(
+                        ui,
+                        &nations,
+                        object_id,
+                        &mut self.nation_state_search,
+                        &save.index.id_to_display_name,
+                    );
+                    ui.separator();
+                }
                 ui.label(format!("ID {object_id}"));
                 if dirty {
                     ui.separator();
@@ -5577,8 +6843,21 @@ impl eframe::App for TiseApp {
                 }
             });
             ui.separator();
+            if let Some(id) = nation_pick {
+                self.select_object_user(&group, id);
+                return;
+            }
 
-            let mut properties: Vec<_> = value_obj.iter().collect();
+            // Faction finished projects are edited in the virtual Finished Projects group.
+            let mut properties: Vec<_> = value_obj
+                .iter()
+                .filter(|(k, _)| {
+                    let is_effects_names = k.as_str() == statics::TI_PROP_FACTION_EFFECTS_NAMES;
+                    !(group == statics::TI_GROUP_FACTION_STATE
+                        && k.as_str() == statics::TI_PROP_FINISHED_PROJECTS)
+                        && !(Some(&group) == effects_group.as_ref() && is_effects_names)
+                })
+                .collect();
             properties.sort_by_key(|(k, _)| (*k).to_lowercase());
 
             // Movable horizontal split between Properties (top) and Edit (bottom).
@@ -5679,12 +6958,76 @@ mod tests {
         LoadedSave::from_root_for_test(TiValue::Object(root))
     }
 
+    #[test]
+    fn contested_regions_need_claims_from_two_nations() {
+        let claims = |ids: &[i64]| {
+            let mut props = IndexMap::new();
+            props.insert(
+                statics::TI_PROP_CLAIMS.to_string(),
+                TiValue::Array(ids.iter().map(|&i| make_ref(i)).collect()),
+            );
+            props
+        };
+        let mut gamestates = IndexMap::new();
+        gamestates.insert(
+            statics::TI_GROUP_NATION_STATE.to_string(),
+            TiValue::Array(vec![
+                make_ti_entry(10, claims(&[1, 2])),
+                make_ti_entry(11, claims(&[1, 3, 3])),
+                make_ti_entry(12, {
+                    let mut props = claims(&[2]);
+                    props.insert(
+                        statics::TI_PROP_TEMPLATE_NAME.to_string(),
+                        TiValue::String(statics::TI_NATION_TEMPLATE_ALIEN.to_string()),
+                    );
+                    props
+                }),
+            ]),
+        );
+        let mut root = IndexMap::new();
+        root.insert(
+            statics::TI_GAMESTATES.to_string(),
+            TiValue::Object(gamestates),
+        );
+        let save = LoadedSave::from_root_for_test(TiValue::Object(root));
+        let contested = super::contested_region_claimants(&save);
+        assert_eq!(contested.len(), 1);
+        assert_eq!(contested[&1], std::collections::BTreeSet::from([10, 11]));
+        assert!(
+            !contested.contains_key(&2),
+            "alien claims must not contest a region"
+        );
+    }
+
     fn summary(id: i64) -> ObjectSummary {
         ObjectSummary {
             id,
             display_name: id.to_string(),
             index_in_group: 0,
         }
+    }
+
+    #[test]
+    fn effects_state_group_finds_real_group_by_display_name() {
+        let mut gamestates = IndexMap::new();
+        gamestates.insert(
+            "PavonisInteractive.TerraInvicta.TIEffectsState".to_string(),
+            TiValue::Array(vec![make_ti_entry(1, IndexMap::new())]),
+        );
+        gamestates.insert("TIWarState".to_string(), TiValue::Array(vec![]));
+        let mut root = IndexMap::new();
+        root.insert(
+            statics::TI_GAMESTATES.to_string(),
+            TiValue::Object(gamestates),
+        );
+        let save = LoadedSave::from_root_for_test(TiValue::Object(root));
+        assert_eq!(
+            TiseApp::effects_state_group(&save).as_deref(),
+            Some("PavonisInteractive.TerraInvicta.TIEffectsState")
+        );
+
+        let empty = make_hab_save(1, IndexMap::new(), 2, IndexMap::new());
+        assert_eq!(TiseApp::effects_state_group(&empty), None);
     }
 
     #[test]
@@ -5714,6 +7057,33 @@ mod tests {
             singleton_object_id("TITimeState", &[summary(1), summary(2)]),
             None
         );
+    }
+
+    #[test]
+    fn next_day_date_string_rolls_over_month_and_year() {
+        use super::next_day_date_string as f;
+        assert_eq!(
+            f((2026, 11, 3), (0, 20, 15)).as_deref(),
+            Some("2026-11-04T00:20:15.0000000")
+        );
+        assert_eq!(
+            f((2026, 11, 30), (0, 0, 0)).as_deref(),
+            Some("2026-12-01T00:00:00.0000000")
+        );
+        assert_eq!(
+            f((2026, 12, 31), (0, 0, 0)).as_deref(),
+            Some("2027-01-01T00:00:00.0000000")
+        );
+        assert_eq!(
+            f((2028, 2, 28), (0, 0, 0)).as_deref(),
+            Some("2028-02-29T00:00:00.0000000")
+        );
+        assert_eq!(
+            f((2027, 2, 28), (0, 0, 0)).as_deref(),
+            Some("2027-03-01T00:00:00.0000000")
+        );
+        assert_eq!(f((2027, 2, 29), (0, 0, 0)), None);
+        assert_eq!(f((2027, 13, 1), (0, 0, 0)), None);
     }
 
     #[test]

@@ -86,6 +86,10 @@ pub const EN_SELECT_GROUP_LEFT: &str = "Select a group from the left.";
 pub const EN_SELECT_OBJECT: &str = "Select an object.";
 pub const EN_SELECT_PROPERTY: &str = "Select a property to edit.";
 
+/// Placeholders: `{sort_id}`, `{nation_id}`, `{region_id}`, `{region_name}`, `{nation_name}`.
+pub const EN_ACTION_REMOVED_CLAIM: &str =
+    "{sort_id} {nation_id}: removed claim on {region_id} ({region_name}) from {nation_name}";
+
 pub const EN_BTN_GO: &str = "Go";
 pub const EN_BTN_CANCEL: &str = "Cancel";
 
@@ -244,6 +248,14 @@ pub const TI_GROUP_HAB_MODULE_STATE: &str = "PavonisInteractive.TerraInvicta.TIH
 pub const TI_GROUP_ORG_STATE: &str = "PavonisInteractive.TerraInvicta.TIOrgState";
 pub const TI_GROUP_SECTOR_STATE: &str = "PavonisInteractive.TerraInvicta.TISectorState";
 pub const TI_GROUP_FACTION_STATE: &str = "PavonisInteractive.TerraInvicta.TIFactionState";
+pub const TI_GROUP_CONTROL_POINT: &str = "PavonisInteractive.TerraInvicta.TIControlPoint";
+pub const TI_GROUP_NATION_STATE: &str = "PavonisInteractive.TerraInvicta.TINationState";
+pub const TI_GROUP_REGION_STATE: &str = "PavonisInteractive.TerraInvicta.TIRegionState";
+pub const TI_PROP_NATION: &str = "nation";
+pub const EN_LABEL_FILTER_NATION: &str = "Nation:";
+pub const EN_FILTER_ALL_NATIONS: &str = "All Nations";
+pub const EN_FILTER_SELECT_NATION: &str = "Select nation";
+pub const EN_HINT_SEARCH_NATIONS: &str = "Search nations...";
 
 // Hab module / sector properties used for faction filtering.
 pub const TI_PROP_SECTOR: &str = "sector";
@@ -258,6 +270,17 @@ pub const TI_PROP_AVAILABLE_ORGS: &str = "availableOrgs";
 
 // Hab module property for construction state.
 pub const TI_PROP_CONSTRUCTION_COMPLETED: &str = "constructionCompleted";
+pub const TI_PROP_COMPLETION_DATE: &str = "completionDate";
+
+// In-game clock (TITimeState singleton).
+pub const TI_GROUP_TIME_STATE: &str = "TITimeState";
+pub const TI_PROP_CURRENT_DATE_TIME: &str = "currentDateTime";
+
+// "Complete tomorrow" hab module cheat button.
+pub const EN_BUTTON_COMPLETE_TOMORROW: &str = "Complete tomorrow";
+pub const EN_HOVER_COMPLETE_TOMORROW: &str =
+    "Set completionDate to one day after the current in-game time.";
+pub const EN_ERR_READ_GAME_TIME: &str = "Could not read the in-game time from TITimeState.";
 
 // Tech progress entries (TIGlobalResearchState.techProgress).
 pub const TI_FIELD_TECH_TEMPLATE_NAME: &str = "techTemplateName";
@@ -347,10 +370,49 @@ pub const EN_TRAIT_ADD_TYPED: &str = "Add as typed:";
 // Finished one-time-only projects helper.
 pub const EN_PROJECT_EDITOR: &str = "Finished one-time projects";
 pub const EN_AVAILABLE_PROJECT_EDITOR: &str = "Available projects";
+pub const EN_FINISHED_PROJECT_EDITOR: &str = "Finished projects";
+/// Virtual group (not in the save): one object per faction, showing its finished projects.
+pub const GROUP_FINISHED_PROJECTS: &str = "Finished Projects";
+/// Virtual group (not in the save): regions claimed by more than one nation.
+pub const GROUP_CONTESTED_REGIONS: &str = "Contested Regions";
+pub const EN_LABEL_REGION_OWNER: &str = "Owned by:";
+pub const EN_LABEL_CONTESTING_NATIONS: &str = "Nations claiming this region";
+pub const EN_BTN_REMOVE_CLAIM: &str = "Remove claim";
+pub const EN_TAG_REGION_OWNER: &str = " (owner)";
+pub const EN_HINT_OWNER_CLAIM_LOCKED: &str = "The owning nation's claim can't be removed here";
+pub const TI_PROP_CLAIMS: &str = "claims";
+pub const TI_PROP_TEMPLATE_NAME: &str = "templateName";
+/// Template of the Alien Administration pseudo-nation, which claims nearly every region.
+pub const TI_NATION_TEMPLATE_ALIEN: &str = "ALN";
+/// Virtual group (not in the save): the `factionEffectsNames` property of TIEffectsState.
+pub const GROUP_FACTION_EFFECTS: &str = "Faction Effects";
+pub const TI_GROUP_EFFECTS_STATE: &str = "TIEffectsState";
+pub const TI_PROP_FACTION_EFFECTS_NAMES: &str = "factionEffectsNames";
+pub const EN_FACTION_EFFECTS_MISSING: &str = "This faction has no entry in factionEffectsNames.";
+pub const EN_FACTION_EFFECTS_NOT_LIST: &str =
+    "Not a list of effect names; edit it via TIEffectsState.";
+pub const EN_FACTION_EFFECTS_HINT: &str =
+    "Grouped by context (right-click a context header to remove it). Click an effect to remove it.";
+pub const EN_FACTION_EFFECTS_NO_CATALOG: &str =
+    "Set the game folder to validate against TIEffectTemplate.";
+pub const EN_FACTION_EFFECTS_UNKNOWN: &str = "Not found in TIEffectTemplate.";
+pub const EN_FACTION_EFFECTS_WRONG_CONTEXT: &str =
+    "TIEffectTemplate does not list this context for this effect.";
+pub const EN_FACTION_EFFECTS_ADD: &str = "Add\u{2026}";
+pub const EN_FACTION_EFFECTS_REMOVE_CONTEXT: &str = "Remove context";
+pub const EN_FACTION_EFFECTS_NEW_CONTEXT: &str = "New context:";
+pub const EN_FINISHED_PROJECTS_MISSING: &str =
+    "This faction has no editable finishedProjectNames list.";
 pub const EN_PROJECT_CURRENT: &str = "Current projects";
 pub const EN_PROJECT_EDITOR_REMOVE_HINT: &str = "Click a project to remove it.";
 pub const EN_PROJECT_ADD: &str = "Add project";
 pub const EN_PROJECT_SEARCH_HINT: &str = "Search projects to add...";
+pub const EN_BTN_REVERT: &str = "Revert";
+pub const EN_PROJECT_UNAPPLIED: &str = "Unapplied changes";
+pub const EN_PROJECT_REPEATABLE: &str = "Repeatable projects completed";
+pub const EN_PROJECT_REPEATABLE_HINT: &str =
+    "How many times each repeatable project has been completed.";
+pub const EN_PROJECT_REPEATABLE_EMPTY: &str = "No repeatable projects completed yet.";
 pub const EN_PROJECT_NO_GAME_DATA: &str =
     "Set the game folder (\"Game Folder...\" in the top bar) to pick from the full project list.";
 
